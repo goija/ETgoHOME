@@ -1,0 +1,64 @@
+// npm i express ioredis crypto
+import express from 'express';
+import Redis from 'ioredis';
+import crypto from 'crypto';
+
+const app = express();
+app.use(express.json());
+const redis = new Redis(process.env.REDIS_URL);
+
+// Helpers
+const genCode = () => crypto.randomInt(0, 1000000).toString().padStart(6, '0');
+const key = phone => `otp:${phone}`;
+
+// Request code
+app.post('/otp/request', async (req, res) => {
+  const { phone } = req.body;
+  if (!phone) return res.status(400).json({ error: 'phone required' });
+
+  // Rate limit: 1 per 60s, max 5 per 15m
+  const rlKey = `otp:rl:${phone}`;
+  const count = await redis.incr(rlKey);
+  if (count === 1) await redis.expire(rlKey, 900); // 15m window
+  if (count > 5) return res.status(429).json({ error: 'too many requests' });
+
+  const lockKey = `otp:lock:${phone}`;
+  const locked = await redis.set(lockKey, '1', 'NX', 'EX', 60);
+  if (!locked) return res.status(429).json({ error: 'wait before requesting again' });
+
+  const code = genCode();
+  // Store hash only
+  const hash = crypto.createHash('sha256').update(code).digest('hex');
+  await redis.set(key(phone), JSON.stringify({ hash, attempts: 0 }), 'EX', 300); // 5 min TTL
+
+  // TODO: send via SMS provider
+  // await sendSms(phone, `Your code is ${code}`);
+
+  // For demo purposes only—do not return code in production
+  res.json({ status: 'sent', demo_code: code });
+});
+
+// Verify code
+app.post('/otp/verify', async (req, res) => {
+  const { phone, code } = req.body;
+  if (!phone || !code) return res.status(400).json({ error: 'phone and code required' });
+
+  const val = await redis.get(key(phone));
+  if (!val) return res.status(400).json({ error: 'code expired or not requested' });
+
+  const data = JSON.parse(val);
+  if (data.attempts >= 5) return res.status(429).json({ error: 'too many attempts' });
+
+  const hash = crypto.createHash('sha256').update(code).digest('hex');
+  if (hash !== data.hash) {
+    data.attempts += 1;
+    await redis.set(key(phone), JSON.stringify(data), 'KEEPTTL');
+    return res.status(400).json({ error: 'invalid code' });
+  }
+
+  await redis.del(key(phone));
+  res.json({ verified: true });
+});
+
+app.listen(3000, () => console.log('OTP server on :3000'));
+
